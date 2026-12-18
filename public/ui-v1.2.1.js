@@ -4,8 +4,26 @@
   let officialHolidays = [];
   let holidayOverrides = [];
   let customHolidays = [];
-  let loading = false;
+  let activeLoad = null;
   let loadedOnce = false;
+  let queuedLoad = null;
+  let dataState = {status:"idle",uid:null,year:null,lastSyncedAt:null,message:""};
+  const sameAccount = uid => Boolean(uid && uid === session?.user?.id && uid === profile?.id);
+  function setDataState(status, uid, year, message = "") {
+    dataState = { status, uid, year, message,
+      lastSyncedAt: status === "ready" ? new Date().toISOString() :
+        (dataState.uid === uid ? dataState.lastSyncedAt : null) };
+    window.dispatchEvent(new CustomEvent("ejazati:data-status", {detail: {...dataState}}));
+  }
+  // The planner can inspect real holiday records and their per-account overrides.
+  // Never expose cached records from a different authenticated account.
+  window.EjazatiData = Object.freeze({
+    status: () => sameAccount(dataState.uid) ? {...dataState} :
+      {status:"idle",uid:null,year:null,lastSyncedAt:null,message:""},
+    officialRows: () => sameAccount(dataState.uid) && dataState.status === "ready" ? officialHolidays.map(h=>({...h})) : [],
+    overrideRows: () => sameAccount(dataState.uid) && dataState.status === "ready" ? holidayOverrides.map(h=>({...h})) : [],
+    refresh: () => freshLoad()
+  });
 
   const yearNow = () => Number(new Intl.DateTimeFormat("en", { year: "numeric", timeZone: UAE_TZ }).format(new Date()));
   const normalizeUsername = (value) => String(value || "").trim().toLowerCase();
@@ -152,7 +170,7 @@
           holiday_date: override?.override_date || holiday.holiday_date,
           name: override?.override_name || holiday.name_ar,
           official: true,
-          status: holiday.status,
+          status: override?.override_date && override.override_date !== holiday.holiday_date ? "expected" : holiday.status,
           source_name: holiday.source_name,
           source_url: holiday.source_url,
           source_kind: holiday.source_kind,
@@ -178,27 +196,7 @@
   }
 
   function consumptionForCurrentYear() {
-    const year = yearNow();
-    const startYear = new Date(year, 0, 1);
-    const endYear = new Date(year, 11, 31);
-    let used = 0;
-    let reserved = 0;
-
-    for (const leave of (leaves || [])) {
-      if (!leave.deduct_from_balance) continue;
-      let start = pd(leave.start_date);
-      let end = pd(leave.end_date);
-      if (end < startYear || start > endYear) continue;
-      if (start < startYear) start = new Date(startYear);
-      if (end > endYear) end = new Date(endYear);
-
-      for (let day = new Date(start); day <= end; day.setDate(day.getDate() + 1)) {
-        if (!isWorkday(day)) continue;
-        if (day < TODAY) used += 1;
-        else reserved += 1;
-      }
-    }
-    return { used, reserved };
+    return EjazatiCore.consumption(leaves,ymd(TODAY),settings?.weekend_days||[6,0],holidays);
   }
 
   totals = function totalsV121() {
@@ -218,14 +216,42 @@
     };
   };
 
-  async function freshLoad() {
-    if (loading || !session?.user?.id || !profile?.id) return;
-    loading = true;
-    const uid = session.user.id;
+  function freshLoad() {
+    const uid=session?.user?.id,epoch=authEpoch;
+    if(!sameAccount(uid))return Promise.resolve(false);
+    if(activeLoad){
+      if(queuedLoad?.uid===uid&&queuedLoad.epoch===epoch)return queuedLoad.promise;
+      const queued={uid,epoch,promise:null};
+      queued.promise=activeLoad.then(()=>{
+        if(queuedLoad===queued)queuedLoad=null;
+        return epoch===authEpoch&&sameAccount(uid)?freshLoad():false;
+      });
+      queuedLoad=queued;
+      return queued.promise;
+    }
+    const task=Promise.resolve().then(()=>performFreshLoad(uid,epoch));
+    const tracked=task.finally(()=>{if(activeLoad===tracked)activeLoad=null;});
+    activeLoad=tracked;
+    return tracked;
+  }
+
+  async function performFreshLoad(uid,epoch) {
+    const stillCurrent = () => epoch === authEpoch && sameAccount(uid);
+    if(!stillCurrent())return false;
+    const oldUid = dataState.uid;
+    if(oldUid && oldUid !== uid) {
+      settings = null; leaves = []; holidays = []; releases = [];
+      customHolidays = []; officialHolidays = []; holidayOverrides = []; loadedOnce = false;
+    }
+    let year = yearNow();
+    setDataState("loading",uid,year);
     try {
-      try { await client.rpc("ejazati_ensure_current_year"); } catch (_) {}
-      const year = yearNow();
-      const [s, l, c, v, o, ov] = await Promise.all([
+      refreshToday();
+      const ensured=await client.rpc("ejazati_ensure_current_year");
+      if(ensured.error)throw ensured.error;
+      if(!stillCurrent())return false;
+      year=yearNow();
+      const [s,l,c,v,o,ov] = await Promise.all([
         client.from("ejazati_leave_settings").select("*").eq("user_id", uid).single(),
         client.from("ejazati_leaves").select("*").eq("user_id", uid).order("start_date", { ascending: false }),
         client.from("ejazati_holidays").select("*").eq("user_id", uid).order("holiday_date"),
@@ -233,40 +259,61 @@
         client.from("ejazati_official_holidays").select("*").gte("holiday_year", year - 1).lte("holiday_year", year + 2).order("holiday_date"),
         client.from("ejazati_holiday_overrides").select("*").eq("user_id", uid)
       ]);
-
-      settings = s.data || { user_id: uid, base_balance: 30, carried_balance: 0, weekend_days: [6, 0], balance_year: year, year_opening_balance: 30, balance_adjustment: 0 };
-      leaves = l.data || [];
-      customHolidays = c.data || [];
-      releases = v.data || [];
-      officialHolidays = o.data || [];
-      holidayOverrides = ov.data || [];
-
-      // Fallback: if a new year was opened before the daily sync ran, request an immediate sync once.
-      if (!o.error && officialHolidays.length === 0) {
+      if(!stillCurrent())return false;
+      for(const result of [s,l,c,o,ov])if(result.error)throw result.error;
+      if(!s.data || s.data.user_id !== uid ||
+         !Array.isArray(l.data) || !Array.isArray(c.data) || !Array.isArray(o.data) || !Array.isArray(ov.data))
+        throw new Error("تعذر التحقق من بيانات الحساب");
+      // Never use a fabricated default or the prior year's opening balance.
+      if (Number(s.data.balance_year) !== year || yearNow() !== year)
+        throw new Error("تعذر التحقق من افتتاح رصيد السنة الحالية");
+      let nextOfficial = o.data;
+      // The verified daily server job handles regular synchronisation. This is only a
+      // one-off recovery when the current year itself is absent, never when a user disables a holiday.
+      if(!nextOfficial.some(h=>Number(h.holiday_year)===year)){
         try {
           await fetch(`${SUPABASE_URL}/functions/v1/ejazati-holidays-sync?year=${year}`, {
-            method: "POST",
-            headers: { "apikey": SUPABASE_KEY, "Content-Type": "application/json" },
-            body: JSON.stringify({ year })
+            method:"POST", headers:{"apikey":SUPABASE_KEY,"Content-Type":"application/json"},
+            body:JSON.stringify({year})
           });
-          const retry = await client.from("ejazati_official_holidays").select("*").gte("holiday_year", year - 1).lte("holiday_year", year + 2).order("holiday_date");
-          if (!retry.error) officialHolidays = retry.data || [];
+          const retry=await client.from("ejazati_official_holidays").select("*").gte("holiday_year",year-1).lte("holiday_year",year+2).order("holiday_date");
+          if(!retry.error && Array.isArray(retry.data)) nextOfficial=retry.data;
         } catch (_) {}
       }
-
-      holidays = allEffectiveHolidays();
-
-      if (o.error) console.error("Ejazati official holidays", o.error);
-      if (ov.error) console.error("Ejazati holiday overrides", ov.error);
-      if (profile.role === "owner") await loadAdmin();
-      loadedOnce = true;
+      if(!stillCurrent())return false;
+      if(yearNow()!==year)throw new Error("تغيرت السنة أثناء المزامنة؛ أعد المحاولة");
+      if(!nextOfficial.some(h=>Number(h.holiday_year)===year))
+        throw new Error("لم يتوفر تقويم العطلات للسنة الحالية");
+      // Commit all required datasets together after the account and date checks.
+      settings=s.data; leaves=l.data; customHolidays=c.data;
+      // WAM reported the formal FAHR and MoHRE announcement for January 1, 2027.
+      // This read-only annotation leaves the shared database and users' overrides intact.
+      officialHolidays=nextOfficial.map(h=>
+        h.holiday_date==="2027-01-01" && h.name_ar==="رأس السنة الميلادية" && h.status!=="confirmed"
+          ? {...h,status:"confirmed",source_name:"وكالة أنباء الإمارات (وام)",
+            source_kind:"official",source_url:"https://www.wam.ae/en/article/c3qc3zq-friday-january-2027-announced-public-holiday-for",
+            source_note:"أعلن رسميًا أن الجمعة 1 يناير 2027 عطلة رأس السنة الميلادية."}
+          : h);
+      holidayOverrides=ov.data;
+      if(!v.error && Array.isArray(v.data))releases=v.data;
+      holidays=allEffectiveHolidays();
+      if(profile.role === "owner") await loadAdmin();
+      if(!stillCurrent())return false;
+      loadedOnce=true;
+      setDataState("ready",uid,year);
       render();
-    } finally {
-      loading = false;
+      return true;
+    } catch(error) {
+      if(stillCurrent()){
+        setDataState("error",uid,year,"تعذر التحقق من رصيد السنة الحالية ومزامنة بياناتها. أعد المحاولة.");
+        toast("تعذر تحديث البيانات؛ احتُفظ بآخر بيانات محمّلة دون اعتبار الرصيد الحالي متحققًا منه. أعد المحاولة.");
+      }
+      return false;
     }
   }
 
   loadData = freshLoad;
+  window.ejazatiBackupSnapshot=()=>({settings,leaves,holidays:customHolidays,holiday_overrides:holidayOverrides});
 
   const previousRenderSettings = renderSettings;
   renderSettings = function renderSettingsV121() {
@@ -324,25 +371,29 @@
   };
 
   window.resetCurrentYearBalance = async function resetCurrentYearBalanceV121() {
-    if (!confirm("إعادة الرصيد الحالي إلى احتساب الرصيد الأساسي + المرحّل، مع احتساب الإجازات المسجلة؟")) return;
-    const base = Number(document.getElementById("baseBalance")?.value || 0);
-    const carried = Number(document.getElementById("carryBalance")?.value || 0);
-    const expiry = document.getElementById("carryExpiry")?.value || null;
-    const validCarry = carried > 0 && (!expiry || expiry >= `${yearNow()}-01-01`) ? carried : 0;
-
-    const { error } = await client.from("ejazati_leave_settings").update({
-      base_balance: base,
-      carried_balance: carried,
-      carry_expiry: expiry,
-      weekend_days: (document.getElementById("weekendDays")?.value || "6,0").split(",").map(Number),
-      balance_year: yearNow(),
-      year_opening_balance: base + validCarry,
-      balance_adjustment: 0,
-      updated_at: new Date().toISOString()
-    }).eq("user_id", session.user.id);
-    if (error) return toast("تعذر إعادة احتساب الرصيد");
-    await freshLoad();
-    toast("تمت إعادة احتساب الرصيد الحالي");
+    if(!window.EjazatiYear?.isCurrent())return toast("يلزم تحديث رصيد هذه السنة أولًا.");
+    if(!confirm("إعادة الرصيد الحالي إلى الرصيد الأساسي + المرحّل الصالح عند افتتاح السنة، مع احتساب الإجازات المسجلة؟"))return;
+    const uid=session.user.id,epoch=authEpoch,year=Number(settings.balance_year),updatedAt=settings.updated_at;
+    const baseValue=document.getElementById("baseBalance")?.value,carryValue=document.getElementById("carryBalance")?.value;
+    const base=Number(baseValue),carried=Number(carryValue);
+    if(baseValue===""||carryValue===""||[base,carried].some(v=>!Number.isSafeInteger(v)||v<0||v>100000))
+      return toast("الرصيد يجب أن يكون عددًا صحيحًا من 0 إلى 100000");
+    const expiry=document.getElementById("carryExpiry")?.value||null;
+    if(expiry&&!EjazatiCore.validDate(expiry))return toast("تحقق من تاريخ انتهاء المرحّل");
+    const validCarry=window.EjazatiYear.carryForYear({carried_balance:carried,carry_expiry:expiry},year);
+    if(yearNow()!==year||epoch!==authEpoch||uid!==session?.user?.id)return toast("تغير الحساب أو السنة. أعد المزامنة.");
+    let query=client.from("ejazati_leave_settings").update({
+      base_balance:base,carried_balance:carried,carry_expiry:expiry,
+      weekend_days:(document.getElementById("weekendDays")?.value||"6,0").split(",").map(Number),
+      year_opening_balance:base+validCarry,balance_adjustment:0,updated_at:new Date().toISOString()
+    }).eq("user_id",uid).eq("balance_year",year);
+    if(updatedAt)query=query.eq("updated_at",updatedAt);
+    const result=await query.select("balance_year").maybeSingle();
+    if(result.error)return toast("تعذر إعادة احتساب الرصيد");
+    if(epoch!==authEpoch||uid!==session?.user?.id)return;
+    if(!result.data){await freshLoad();return toast("تغير الرصيد أو السنة أثناء الحفظ؛ أعد المزامنة.");}
+    const refreshed=await freshLoad();
+    toast(refreshed===false?"تم حفظ الرصيد؛ أعد المزامنة للتحقق من العرض.":"تمت إعادة احتساب الرصيد الحالي");
   };
 
   renderCalendar = function renderCalendarV121() {
@@ -512,22 +563,8 @@
     restructureBalanceFields();
     injectCalendarLegend();
 
-    let attempts = 0;
-    const waitForAccount = () => {
-      if (session?.user?.id && profile?.id) {
-        freshLoad();
-        return;
-      }
-      attempts += 1;
-      if (attempts < 50) setTimeout(waitForAccount, 200);
-    };
-    setTimeout(waitForAccount, 100);
+    // Startup and auth changes are coordinated once by index.html.
 
-    try {
-      client.auth.onAuthStateChange((_event, newSession) => {
-        if (newSession) setTimeout(() => freshLoad(), 250);
-      });
-    } catch (_) {}
   }
 
   boot();

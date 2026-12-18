@@ -395,7 +395,7 @@
     if (!start || !end || !start.value) return;
 
     const next = addOneDay(start.value);
-    end.min = next;
+    end.min = start.value;
     if (force || !end.value || end.value <= start.value) {
       end.value = next;
     }
@@ -422,11 +422,11 @@
       oldOpenLeave(id);
       bindLeaveDates();
       if (!id) {
-        setTimeout(() => syncLeaveEndFromStart(true), 0);
+        syncLeaveEndFromStart(true);
       } else {
         const start = document.getElementById("leaveFrom");
         const end = document.getElementById("leaveTo");
-        if (start && end && start.value) end.min = addOneDay(start.value);
+        if (start && end && start.value) end.min = start.value;
       }
     };
   }
@@ -467,18 +467,7 @@
   bindLeaveDates();
   watchTopDate();
 
-  // Refresh existing UI immediately if account/data are already loaded.
-  const refresh = () => {
-    try {
-      if (typeof profile !== "undefined" && profile && typeof render === "function") {
-        render();
-      } else {
-        renderCalendar();
-        updateVersionUI();
-      }
-    } catch (_) {}
-  };
-
-  setTimeout(refresh, 150);
-  setTimeout(refresh, 700);
+  // Refresh only calendar metadata here; render() would overwrite unsaved settings.
+  renderCalendar();
+  updateVersionUI();
 })();
