@@ -128,7 +128,7 @@
       if (!carryField.querySelector(".carryAutoHelp")) {
         const help = document.createElement("small");
         help.className = "carryAutoHelp";
-        help.textContent = "أي رصيد مرحّل تضيفه هنا يُضاف تلقائيًا إلى رصيدك الحالي فور الحفظ.";
+        help.textContent = "ينعكس المرحّل في رصيد السنة إذا كان صالحًا عند افتتاحها؛ راجع مقداره وتاريخ انتهائه.";
         carryField.appendChild(help);
       }
 
@@ -158,28 +158,36 @@
       expiry.value = "";
     }
 
-    carry.dataset.v124OriginalCarry = String(Number(settings?.carried_balance || 0));
-    current.dataset.v124ManualBase = String(Number(current.value || 0));
+    // The existing rollover includes carry only when valid on January 1; avoid
+    // subtracting a stale, expired prior-year carry that was not in this opening.
+    const currentYear=yearNow();
+    const carryOnOpening=(amount,expiryValue)=>Number(amount)>0 && (!expiryValue||expiryValue>=`${currentYear}-01-01`) ? Number(amount) : 0;
+    carry.dataset.v124OriginalCarry = String(carryOnOpening(settings?.carried_balance,settings?.carry_expiry));
+    current.dataset.v124ManualBase = String(totals().rawAvailable);
+    current.dataset.v124ManuallyEdited = "0";
+    const initialPreview=document.getElementById("carryDeltaPreview");
+    if(initialPreview)initialPreview.textContent="+0 يوم";
     if (carry.dataset.v124Bound === "1") return;
     carry.dataset.v124Bound = "1";
 
+    const currentCarry = () => {
+      const amount=Number(carry.value||0);
+      return amount>0 && (!expiry?.value||expiry.value>=`${yearNow()}-01-01`) ? amount : 0;
+    };
     const recalc = () => {
-      const newCarry = Number(carry.value || 0);
       const manualBase = Number(current.dataset.v124ManualBase || 0);
-      const delta = newCarry - Number(carry.dataset.v124OriginalCarry || 0);
+      const delta = currentCarry() - Number(carry.dataset.v124OriginalCarry || 0);
       current.value = String(Math.max(0, Math.round(manualBase + delta)));
-
       const preview = document.getElementById("carryDeltaPreview");
       if (preview) preview.textContent = `${delta >= 0 ? "+" : ""}${delta} يوم`;
     };
-
     carry.addEventListener("input", recalc);
-
+    expiry?.addEventListener("input",recalc);
+    expiry?.addEventListener("change",recalc);
     current.addEventListener("input", () => {
-      const newCarry = Number(carry.value || 0);
-      const delta = newCarry - Number(carry.dataset.v124OriginalCarry || 0);
-      const currentTyped = Number(current.value || 0);
-      current.dataset.v124ManualBase = String(currentTyped - delta);
+      const delta = currentCarry() - Number(carry.dataset.v124OriginalCarry || 0);
+      current.dataset.v124ManualBase = String(Number(current.value || 0) - delta);
+      current.dataset.v124ManuallyEdited = "1";
     });
   }
 
@@ -366,68 +374,58 @@
   let savingSettings=false;
   window.saveSettings = async function saveSettingsV124() {
     if(savingSettings)return;
+    if(!window.EjazatiYear?.isCurrent())return toast("يلزم تحديث رصيد السنة قبل حفظ الإعدادات.");
     savingSettings=true;
+    const uid=session.user.id,epoch=authEpoch,expectedYear=Number(settings.balance_year),updatedAt=settings.updated_at;
+    const same=()=>epoch===authEpoch&&session?.user?.id===uid&&window.EjazatiYear?.isCurrent()&&yearNow()===expectedYear;
     try {
-    const username = String(document.getElementById("accountUsername")?.value || profile?.username || "").trim().toLowerCase();
-    if (!/^[a-z0-9._-]{3,30}$/.test(username)) return toast("تحقق من اسم المستخدم");
-
-    const base=Number(document.getElementById("baseBalance")?.value||0),carryValue=Number(document.getElementById("carryBalance")?.value||0),currentValue=Number(document.getElementById("currentBalanceInput")?.value||0);
-    if([base,carryValue,currentValue].some(v=>!Number.isSafeInteger(v)||v<0||v>100000))return toast('الرصيد يجب أن يكون عددًا صحيحًا من 0 إلى 100000');
-    const profileRes = await client.from("ejazati_profiles").update({
-      display_name: document.getElementById("displayName")?.value?.trim() || null,
-      username,
-      updated_at: new Date().toISOString()
-    }).eq("id", session.user.id);
-
-    if (profileRes.error) {
-      return toast(profileRes.error.code === "23505" ? "اسم المستخدم مستخدم بالفعل" : "تعذر حفظ الحساب");
-    }
-
-    const oldCarry = Number(settings?.carried_balance || 0);
-    const newCarry = Math.max(0, Number(document.getElementById("carryBalance")?.value || 0));
-    const carryDelta = newCarry - oldCarry;
-
-    const consumption = getConsumptionForYear();
-    const oldOpening = Number(
-      settings?.year_opening_balance ??
-      (Number(settings?.base_balance || 0) + oldCarry)
-    );
-
-    // Carried balance is part of the current year's entitlement immediately.
-    const newOpening = oldOpening + carryDelta;
-
-    const currentRaw = document.getElementById("currentBalanceInput")?.value;
-    const targetCurrent = currentRaw === "" || currentRaw == null
-      ? null
-      : Math.max(0, Number(currentRaw));
-
-    const naturalCurrentAfterCarry = newOpening - consumption.used - consumption.reserved;
-    const newAdjustment = Number.isFinite(targetCurrent)
-      ? Math.round(targetCurrent - naturalCurrentAfterCarry)
-      : Number(settings?.balance_adjustment || 0);
-
-    const expiryValue = document.getElementById("carryExpiry")?.value || null;
-
-    const settingRes = await client.from("ejazati_leave_settings").upsert({
-      user_id: session.user.id,
-      base_balance: Math.max(0, Number(document.getElementById("baseBalance")?.value || 0)),
-      carried_balance: newCarry,
-      carry_expiry: expiryValue,
-      weekend_days: (document.getElementById("weekendDays")?.value || "6,0").split(",").map(Number),
-      balance_year: settings?.balance_year || yearNow(),
-      year_opening_balance: newOpening,
-      balance_adjustment: newAdjustment,
-      updated_at: new Date().toISOString()
-    });
-
-    if (settingRes.error) return toast("تعذر حفظ إعدادات الإجازة");
-
-    profile.display_name = document.getElementById("displayName")?.value?.trim() || null;
-    profile.username = username;
-
-    await loadData();
-    toast(carryDelta !== 0 ? "تم الحفظ وإضافة الرصيد المرحّل إلى رصيدك الحالي" : "تم حفظ الإعدادات");
-    }catch(_){toast('تعذر الحفظ؛ تحقق من الاتصال');}finally{savingSettings=false;}
+      const username=String(document.getElementById("accountUsername")?.value||profile?.username||"").trim().toLowerCase();
+      const displayName=document.getElementById("displayName")?.value?.trim()||null;
+      if(!/^[a-z0-9._-]{3,30}$/.test(username))return toast("تحقق من اسم المستخدم");
+      const baseInput=document.getElementById("baseBalance"),carryInput=document.getElementById("carryBalance"),currentInput=document.getElementById("currentBalanceInput");
+      const base=Number(baseInput?.value),newCarry=Number(carryInput?.value);
+      const isManual=currentInput?.dataset.v124ManuallyEdited==="1";
+      const targetCurrent=Number(currentInput?.value);
+      if(!baseInput?.value||carryInput?.value===""||[base,newCarry].some(v=>!Number.isSafeInteger(v)||v<0||v>100000)||
+          (isManual&&(currentInput.value===""||!Number.isSafeInteger(targetCurrent)||targetCurrent<0||targetCurrent>100000)))
+        return toast("الرصيد يجب أن يكون عددًا صحيحًا من 0 إلى 100000");
+      const expiryValue=document.getElementById("carryExpiry")?.value||null;
+      if(expiryValue&&!EjazatiCore.validDate(expiryValue))return toast("تحقق من تاريخ انتهاء المرحّل");
+      const weekendDays=(document.getElementById("weekendDays")?.value||"6,0").split(",").map(Number);
+      EjazatiCore.weekdays(weekendDays);
+      const oldCarry=window.EjazatiYear.carryForYear(settings,expectedYear);
+      const eligibleCarry=window.EjazatiYear.carryForYear({carried_balance:newCarry,carry_expiry:expiryValue},expectedYear);
+      const carryDelta=eligibleCarry-oldCarry;
+      const oldOpening=Number(settings.year_opening_balance);
+      const newOpening=oldOpening+carryDelta;
+      if(!Number.isSafeInteger(newOpening)||newOpening<0||newOpening>200000)
+        return toast("الرصيد الافتتاحي الناتج غير صالح؛ راجع الرصيد المرحّل");
+      const consumption=EjazatiCore.consumption(leaves,ymd(TODAY),weekendDays,holidays);
+      const naturalCurrent=newOpening-consumption.used-consumption.reserved;
+      // A displayed zero may be clamped from a negative balance, not a manual edit.
+      // Preserve the existing adjustment unless the user actually edits this field.
+      const newAdjustment=isManual?targetCurrent-naturalCurrent:Number(settings.balance_adjustment||0);
+      const profileRes=await client.from("ejazati_profiles").update({display_name:displayName,username,updated_at:new Date().toISOString()}).eq("id",uid);
+      if(!same())return toast("تغير الحساب أو السنة أثناء الحفظ؛ أعد المحاولة.");
+      if(profileRes.error)return toast(profileRes.error.code==="23505"?"اسم المستخدم مستخدم بالفعل":"تعذر حفظ الحساب");
+      // Compare the exact year and previous update timestamp to prevent stale
+      // settings from overwriting a rollover or another device's newer change.
+      let query=client.from("ejazati_leave_settings").update({
+        base_balance:base,carried_balance:newCarry,carry_expiry:expiryValue,weekend_days:weekendDays,
+        year_opening_balance:newOpening,balance_adjustment:newAdjustment,updated_at:new Date().toISOString()
+      }).eq("user_id",uid).eq("balance_year",expectedYear);
+      if(updatedAt)query=query.eq("updated_at",updatedAt);
+      const settingRes=await query.select("balance_year").maybeSingle();
+      if(settingRes.error)return toast("تعذر حفظ إعدادات الإجازة");
+      if(!settingRes.data){
+        if(same())await loadData();
+        return toast("تغيّر الرصيد على جهاز آخر أو بدأت سنة جديدة؛ أعد المحاولة بعد المزامنة.");
+      }
+      if(!same())return;
+      profile.display_name=displayName;profile.username=username;
+      const refreshed=await loadData();
+      toast(refreshed===false?"تم حفظ الإعدادات؛ أعد المزامنة للتحقق من العرض.":"تم حفظ الإعدادات");
+    }catch(_){toast("تعذر الحفظ؛ تحقق من الاتصال");}finally{savingSettings=false;}
   };
 
   function updateVersionUI() {
@@ -460,11 +458,4 @@
   }
 
   injectStyles();
-  setTimeout(() => {
-    try {
-      setupCarryUI();
-      renderCalendar();
-      updateVersionUI();
-    } catch (_) {}
-  }, 250);
 })();

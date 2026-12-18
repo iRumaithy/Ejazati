@@ -477,7 +477,7 @@
 
   window.applyWaitingUpdate = async function applyWaitingUpdateV12() {
     if (!waitingWorker) return;
-    await client.from("ejazati_backup_history").insert({ user_id: session.user.id, backup_kind: "pre_update", app_version: EJAZATI_VERSION });
+    await client.from("ejazati_backup_history").insert({ user_id: session.user.id, backup_kind: "pre_update", app_version: window.EJAZATI_APP_VERSION||APP_VERSION });
     waitingWorker.postMessage({ type: "SKIP_WAITING" });
   };
 

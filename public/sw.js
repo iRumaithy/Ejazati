@@ -1,10 +1,10 @@
-const VERSION='1.2.13';
+const VERSION='1.3.0';
 const CACHE='ejazati-v'+VERSION;
 const SHELL=[
  './index.html','./manifest.webmanifest','./ejazati-core.js','./auth-hotfix.js',
  './ui-v1.2.0.js','./ui-v1.2.1.js','./ui-v1.2.2.js','./ui-v1.2.3.js',
  './ui-v1.2.4.js','./ui-v1.2.5.js','./ui-v1.2.9.js','./ui-v1.2.10.js',
- './ui-v1.2.11.js','./ui-v1.2.12.js','./assets/icons/icon-192.png',
+ './ui-v1.2.11.js','./ui-v1.2.12.js','./year-v1.3.0.js','./planner-v1.3.0.js','./ui-v1.3.0.js','./assets/icons/icon-192.png',
  './assets/icons/icon-512.png','./assets/icons/apple-touch-icon.png','./assets/icons/icon-32.png'
 ];
 const assetPaths=new Set(SHELL.map(path=>new URL(path,self.location.href).pathname));

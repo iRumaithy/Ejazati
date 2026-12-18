@@ -44,7 +44,7 @@ async function app(t,{loggedIn=true,serviceWorkerError=false,recovery=false,fail
  return {w,db,state,calls,errors,blobs,run:code=>vm.runInContext(code,dom.getInternalVMContext()),async emit(event,s=state.session){insideAuth=true;let returned;try{returned=authCallback(event,s);}finally{insideAuth=false;}await sleep(35);return returned;}};
 }
 test('the complete script chain loads, signs in and displays one current version',async t=>{
- const h=await app(t);assert.deepEqual(h.errors,[]);assert.equal(h.w.document.getElementById('appView').classList.contains('hidden'),false);assert.equal(h.w.EJAZATI_APP_VERSION,'1.2.13');assert.equal(h.w.document.querySelector('#changelogV1212Local .sourceBadge').textContent,'الحالي');assert.match(h.w.document.querySelector('.version').textContent,/1\.2\.13/);
+ const h=await app(t);assert.deepEqual(h.errors,[]);assert.equal(h.w.document.getElementById('appView').classList.contains('hidden'),false);assert.equal(h.w.EJAZATI_APP_VERSION,'1.3.0');assert.equal(h.w.document.querySelector('#ejazatiCanonicalHistory .sourceBadge').textContent,'الإصدار الحالي');assert.match(h.w.document.querySelector('#ejazatiBuildFooter').textContent,/1\.3\.0/);assert.equal(h.w.document.querySelector('#ejazatiCanonicalHistory .currentVersionHero').textContent.includes('v1.3.0'),true);
 });
 test('auth callback releases its lock before loading data and refresh does not overwrite an active form',async t=>{
  const h=await app(t,{loggedIn:false});h.state.session={user:{id:uid}};
@@ -59,7 +59,7 @@ test('failed cloud reads preserve previously loaded leaves and settings',async t
  const h=await app(t);h.run("leaves=[{id:'preserved'}];settings.base_balance=41");h.state.failTable='ejazati_holidays';assert.equal(await h.run('loadData()'),false);assert.equal(h.run('leaves[0].id'),'preserved');assert.equal(h.run('settings.base_balance'),41);assert.match(h.w.document.getElementById('toast').textContent,/آخر بيانات/);
 });
 test('export includes actual custom holidays, overrides and current build',async t=>{
- const h=await app(t);await h.run('exportBackup()');const value=JSON.parse(await h.blobs[0].text());assert.equal(value.app_version,'1.2.13');assert.equal(value.holidays[0].name,'عطلة خاصة');assert.equal(value.holiday_overrides[0].override_name,'موعد معدل');assert.equal(value.holidays.some(x=>x.official),false);
+ const h=await app(t);await h.run('exportBackup()');const value=JSON.parse(await h.blobs[0].text());assert.equal(value.app_version,'1.3.0');assert.equal(value.holidays[0].name,'عطلة خاصة');assert.equal(value.holiday_overrides[0].override_name,'موعد معدل');assert.equal(value.holidays.some(x=>x.official),false);
 });
 test('invalid backups never invoke restore or delete; failed restore reports unchanged data',async t=>{
  const h=await app(t);const before=h.calls.length;const event={target:{files:[{size:100,text:async()=>'{"format":"ejazati-backup-v1"}'}],value:'file'}};
@@ -100,4 +100,18 @@ test('failed or disabled membership never loads profile, admin accounts or leave
  await h.emit('SIGNED_IN');assert.equal(h.calls.some(x=>x.table),false);assert.equal(h.w.document.getElementById('appView').classList.contains('hidden'),true);assert.match(h.w.document.getElementById('authMsg').textContent,/معطّل في إجازاتي/);
  h.state.joinError={code:'NETWORK'};await h.emit('SIGNED_IN');assert.equal(h.calls.some(x=>x.table),false);assert.match(h.w.document.getElementById('authMsg').textContent,/أعد المحاولة/);
  h.state.joinError=null;await h.emit('SIGNED_IN');assert.equal(h.w.document.getElementById('appView').classList.contains('hidden'),false);
+});
+
+test('a prior-year balance is never presented as current when the Dubai rollover cannot be verified',async t=>{
+ const h=await app(t),d=h.w.document;
+ h.state.now='2026-12-31T20:00:00Z';h.state.rpcError={message:'offline'};
+ assert.equal(await h.run('loadData()'),false);
+ assert.equal(d.getElementById('available').textContent,'—');
+ assert.equal(h.run('settings.balance_year'),2026);
+ h.state.rpcError=null;
+ Object.assign(h.db.ejazati_leave_settings[0],{balance_year:2027,year_opening_balance:35,balance_adjustment:0});
+ h.db.ejazati_official_holidays.push({id:'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',holiday_year:2027,holiday_date:'2027-01-01',name_ar:'رأس السنة الميلادية',status:'expected'});
+ assert.equal(await h.run('loadData()'),true);
+ assert.equal(d.getElementById('available').textContent,'35');
+ assert.equal(h.run("holidays.find(x=>x.holiday_date==='2027-01-01').status"),'confirmed');
 });
